@@ -13,6 +13,12 @@ import tempfile
 
 os.environ["YUE_DB"] = os.path.join(tempfile.mkdtemp(prefix="yue-license-test-"), "test.db")
 os.environ["YUE_ADMIN_PASSWORD"] = "testpass"
+# SQLite by default; set MONGODB_TEST_URI to run the same checks against MongoDB.
+os.environ.pop("MONGODB_URI", None)
+MONGO = os.environ.get("MONGODB_TEST_URI")
+if MONGO:
+    os.environ["MONGODB_URI"] = MONGO
+    os.environ["MONGODB_DB"] = "yue_license_test"
 import app  # noqa: E402
 
 FAILS = 0
@@ -57,7 +63,7 @@ def form(path, data, cookie=None):
     return call("POST", path, body, h)
 
 
-app.init_db()
+app.store()
 
 # admin login
 st, _ = form("/admin/login", {"password": "wrong"})
@@ -68,9 +74,15 @@ cookie = st["headers"]["Set-Cookie"].split(";")[0]
 
 # create a key
 form("/admin/create", {"count": "1", "expires": "", "max_devices": "1", "owner": "tester"}, cookie)
-conn = sqlite3.connect(os.environ["YUE_DB"])
-key = conn.execute("SELECT key FROM keys").fetchone()[0]
-kid = conn.execute("SELECT id FROM keys").fetchone()[0]
+if MONGO:
+    import pymongo
+    _c = pymongo.MongoClient(MONGO)["yue_license_test"]
+    _k = _c["keys"].find_one()
+    key, kid = _k["key"], _k["_id"]
+else:
+    conn = sqlite3.connect(os.environ["YUE_DB"])
+    key = conn.execute("SELECT key FROM keys").fetchone()[0]
+    kid = conn.execute("SELECT id FROM keys").fetchone()[0]
 check("key created", key.startswith("YUE-"))
 
 # activate + device limit
@@ -108,7 +120,10 @@ check("activate after clearing expiry", r["ok"])
 
 # unlimited-device key (max_devices 0 = any device)
 form("/admin/create", {"count": "1", "expires": "", "max_devices": "0", "owner": "multi"}, cookie)
-key2 = conn.execute("SELECT key FROM keys WHERE owner='multi'").fetchone()[0]
+if MONGO:
+    key2 = pymongo.MongoClient(MONGO)["yue_license_test"]["keys"].find_one({"owner": "multi"})["key"]
+else:
+    key2 = conn.execute("SELECT key FROM keys WHERE owner='multi'").fetchone()[0]
 ok = all(json.loads(post("/api/activate", {"key": key2, "hwid": "dev-%d" % i})[1])["ok"] for i in range(4))
 check("unlimited-device key activates 4 devices", ok)
 
@@ -116,5 +131,8 @@ form("/admin/key_action", {"id": str(kid), "action": "delete"}, cookie)
 r = json.loads(post("/api/activate", {"key": key, "hwid": "phone-B"})[1])
 check("activate after delete", r["status"] == "invalid")
 
-print("\nAPI TEST %s (%d failures)" % ("PASSED" if not FAILS else "FAILED", FAILS))
+if MONGO:
+    pymongo.MongoClient(MONGO).drop_database("yue_license_test")
+print("\nAPI TEST %s (%d failures) [%s]" % ("PASSED" if not FAILS else "FAILED", FAILS,
+      "mongodb" if MONGO else "sqlite"))
 raise SystemExit(1 if FAILS else 0)

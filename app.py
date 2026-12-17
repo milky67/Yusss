@@ -2,20 +2,25 @@
 """
 Yue Mods license server + web admin panel.
 
-Stdlib only (http.server + sqlite3): it runs on the phone (Spck / Termux),
-on a VPS, or as a WSGI app on Vercel (`app` is exported at the bottom).
+Two storage backends behind one small interface:
+  * SQLite  (default -- stdlib only, works offline on the phone / Spck)
+  * MongoDB (set MONGODB_URI -- e.g. Atlas -- persists when hosted on Vercel)
 
-  python3 app.py            -> http://127.0.0.1:8099/admin
+  python3 app.py                  -> http://127.0.0.1:8099/admin
+  MONGODB_URI=mongodb+srv://... python3 app.py
 
 What it does:
   * the mod calls the license API: activate / heartbeat / deactivate,
   * you manage users from the admin panel: create keys, ban, unban,
-    disable, enable, revoke, delete, reset devices, extend expiry,
-  * every key can be bound to devices (HWID) and expire,
+    disable, enable, revoke, delete, reset devices, set an exact expiry
+    date+time,
+  * every key can be bound to devices (HWID) or work on any device,
   * every admin action is written to an audit log.
 
 Config (environment variables, all optional):
-  YUE_DB        sqlite file (default: server/data/yue_license.db)
+  MONGODB_URI   use MongoDB instead of SQLite
+  MONGODB_DB    mongo database name (default: yue_license)
+  YUE_DB        sqlite file (default: data/yue_license.db)
   YUE_PORT      listen port (default 8099)
   YUE_ADMIN_PASSWORD   first-run admin password (default: changeme)
   YUE_SECRET    token signing secret (default: generated once into data/secret.key)
@@ -44,91 +49,374 @@ TOKEN_TTL = 24 * 3600          # license token lifetime (seconds)
 ADMIN_TTL = 12 * 3600          # admin session lifetime
 STATUSES = ("active", "disabled", "banned", "revoked")
 
-# --------------------------------------------------------------------------- #
-# storage
-# --------------------------------------------------------------------------- #
-_local = threading.local()
-
-
-def db():
-    """One sqlite connection per thread (http.server is threaded)."""
-    c = getattr(_local, "conn", None)
-    if c is None:
-        d = os.path.dirname(DB_PATH)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        c = sqlite3.connect(DB_PATH, timeout=15)
-        c.row_factory = sqlite3.Row
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA busy_timeout=15000")
-        _local.conn = c
-    return c
-
-
-def init_db():
-    c = db()
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS keys (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        key TEXT UNIQUE NOT NULL,
-        status TEXT NOT NULL DEFAULT 'active',
-        note TEXT NOT NULL DEFAULT '',
-        owner TEXT NOT NULL DEFAULT '',
-        max_devices INTEGER NOT NULL DEFAULT 1,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL DEFAULT 0,
-        last_seen_at INTEGER NOT NULL DEFAULT 0,
-        last_ip TEXT NOT NULL DEFAULT ''
-    );
-    CREATE TABLE IF NOT EXISTS devices (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        key_id INTEGER NOT NULL,
-        hwid TEXT NOT NULL,
-        model TEXT NOT NULL DEFAULT '',
-        first_seen INTEGER NOT NULL,
-        last_seen INTEGER NOT NULL,
-        last_ip TEXT NOT NULL DEFAULT '',
-        UNIQUE(key_id, hwid)
-    );
-    CREATE TABLE IF NOT EXISTS admin_sessions (
-        token TEXT PRIMARY KEY,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS admin (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        password_hash TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS audit (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        at INTEGER NOT NULL,
-        actor TEXT NOT NULL,
-        action TEXT NOT NULL,
-        detail TEXT NOT NULL
-    );
-    """)
-    c.commit()
-    if c.execute("SELECT COUNT(*) FROM admin").fetchone()[0] == 0:
-        pw = os.environ.get("YUE_ADMIN_PASSWORD", "changeme")
-        c.execute("INSERT INTO admin(id, password_hash) VALUES(1, ?)", (hash_password(pw),))
-        c.commit()
-        log("admin password initialised (change it in the panel)")
-
 
 def log(msg):
     print("[yue] " + msg, flush=True)
 
 
-def audit(actor, action, detail):
-    c = db()
-    c.execute("INSERT INTO audit(at, actor, action, detail) VALUES(?,?,?,?)",
-              (int(time.time()), actor, action, detail))
-    c.commit()
+# =========================================================================== #
+# storage layer
+# =========================================================================== #
+class SqliteStore:
+    """Default backend: stdlib sqlite3, one connection per thread."""
+    name = "sqlite"
+
+    def __init__(self, path):
+        self.path = path
+        self._local = threading.local()
+        self._init()
+
+    def _db(self):
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            d = os.path.dirname(self.path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            c = sqlite3.connect(self.path, timeout=15)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA busy_timeout=15000")
+            self._local.conn = c
+        return c
+
+    def _init(self):
+        c = self._db()
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS keys (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            key TEXT UNIQUE NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            note TEXT NOT NULL DEFAULT '',
+            owner TEXT NOT NULL DEFAULT '',
+            max_devices INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL DEFAULT 0,
+            last_seen_at INTEGER NOT NULL DEFAULT 0,
+            last_ip TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS devices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            key_id INTEGER NOT NULL,
+            hwid TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '',
+            first_seen INTEGER NOT NULL,
+            last_seen INTEGER NOT NULL,
+            last_ip TEXT NOT NULL DEFAULT '',
+            UNIQUE(key_id, hwid)
+        );
+        CREATE TABLE IF NOT EXISTS admin_sessions (
+            token TEXT PRIMARY KEY,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS admin (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            password_hash TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at INTEGER NOT NULL,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            detail TEXT NOT NULL
+        );
+        """)
+        c.commit()
+        if c.execute("SELECT COUNT(*) FROM admin").fetchone()[0] == 0:
+            c.execute("INSERT INTO admin(id, password_hash) VALUES(1, ?)",
+                      (hash_password(os.environ.get("YUE_ADMIN_PASSWORD", "changeme")),))
+            c.commit()
+            log("admin password initialised (change it in the panel)")
+
+    # ---- keys ----
+    def key_by_str(self, key):
+        r = self._db().execute("SELECT * FROM keys WHERE key=?", (key,)).fetchone()
+        return dict(r) if r else None
+
+    def key_by_id(self, kid):
+        r = self._db().execute("SELECT * FROM keys WHERE id=?", (kid,)).fetchone()
+        return dict(r) if r else None
+
+    def keys_list(self, q="", status="", limit=400):
+        sql, where, args = "SELECT * FROM keys", [], []
+        if q:
+            where.append("(key LIKE ? OR owner LIKE ? OR note LIKE ? OR id IN (SELECT key_id FROM devices WHERE hwid LIKE ?))")
+            args += ["%" + q + "%"] * 4
+        if status:
+            where.append("status=?")
+            args.append(status)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self._db().execute(sql, args).fetchall()]
+
+    def key_insert(self, key, owner, max_devices, created_at, expires_at):
+        c = self._db()
+        cur = c.execute("INSERT INTO keys(key, status, note, owner, max_devices, created_at, expires_at) "
+                        "VALUES(?, 'active', '', ?, ?, ?, ?)",
+                        (key, owner, max_devices, created_at, expires_at))
+        c.commit()
+        return cur.lastrowid
+
+    def key_update(self, kid, fields):
+        if not fields:
+            return
+        sets = ", ".join(k + "=?" for k in fields)
+        c = self._db()
+        c.execute("UPDATE keys SET " + sets + " WHERE id=?", list(fields.values()) + [kid])
+        c.commit()
+
+    def key_delete(self, kid):
+        c = self._db()
+        c.execute("DELETE FROM devices WHERE key_id=?", (kid,))
+        c.execute("DELETE FROM keys WHERE id=?", (kid,))
+        c.commit()
+
+    def active_keys(self):
+        return [r["key"] for r in self._db().execute(
+            "SELECT key FROM keys WHERE status='active' ORDER BY id").fetchall()]
+
+    def stats(self):
+        c = self._db()
+        total = c.execute("SELECT COUNT(*) FROM keys").fetchone()[0]
+        by = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) n FROM keys GROUP BY status")}
+        devices = c.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+        online = c.execute("SELECT COUNT(*) FROM keys WHERE last_seen_at > ?", (time.time() - 300,)).fetchone()[0]
+        return {"total": total, "by": by, "devices": devices, "online": online}
+
+    # ---- devices ----
+    def devices_all(self):
+        return [dict(r) for r in self._db().execute("SELECT * FROM devices ORDER BY last_seen DESC").fetchall()]
+
+    def devices_of(self, kid):
+        return [dict(r) for r in self._db().execute("SELECT * FROM devices WHERE key_id=?", (kid,)).fetchall()]
+
+    def device_add(self, kid, hwid, model, now, ip):
+        c = self._db()
+        c.execute("INSERT INTO devices(key_id, hwid, model, first_seen, last_seen, last_ip) VALUES(?,?,?,?,?,?)",
+                  (kid, hwid, model, now, now, ip))
+        c.commit()
+
+    def device_touch(self, kid, hwid, model, now, ip):
+        c = self._db()
+        if model:
+            c.execute("UPDATE devices SET last_seen=?, last_ip=?, model=? WHERE key_id=? AND hwid=?",
+                      (now, ip, model, kid, hwid))
+        else:
+            c.execute("UPDATE devices SET last_seen=?, last_ip=? WHERE key_id=? AND hwid=?",
+                      (now, ip, kid, hwid))
+        c.commit()
+
+    def device_delete(self, kid, hwid):
+        c = self._db()
+        c.execute("DELETE FROM devices WHERE key_id=? AND hwid=?", (kid, hwid))
+        c.commit()
+
+    def devices_clear(self, kid):
+        c = self._db()
+        c.execute("DELETE FROM devices WHERE key_id=?", (kid,))
+        c.commit()
+
+    # ---- admin sessions ----
+    def session_get(self, token):
+        r = self._db().execute("SELECT * FROM admin_sessions WHERE token=?", (token,)).fetchone()
+        return dict(r) if r else None
+
+    def session_add(self, token, now, expires):
+        c = self._db()
+        c.execute("INSERT INTO admin_sessions(token, created_at, expires_at) VALUES(?,?,?)",
+                  (token, now, expires))
+        c.commit()
+
+    def session_delete(self, token):
+        c = self._db()
+        c.execute("DELETE FROM admin_sessions WHERE token=?", (token,))
+        c.commit()
+
+    def session_cleanup(self, now):
+        c = self._db()
+        c.execute("DELETE FROM admin_sessions WHERE expires_at < ?", (now,))
+        c.commit()
+
+    # ---- admin password ----
+    def admin_password(self):
+        r = self._db().execute("SELECT password_hash FROM admin WHERE id=1").fetchone()
+        return r["password_hash"] if r else None
+
+    def admin_set_password(self, h):
+        c = self._db()
+        c.execute("UPDATE admin SET password_hash=? WHERE id=1", (h,))
+        c.commit()
+
+    # ---- audit ----
+    def audit_add(self, at, actor, action, detail):
+        c = self._db()
+        c.execute("INSERT INTO audit(at, actor, action, detail) VALUES(?,?,?,?)", (at, actor, action, detail))
+        c.commit()
+
+    def audit_list(self, limit=300):
+        return [dict(r) for r in self._db().execute(
+            "SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
 
 
-# --------------------------------------------------------------------------- #
+class MongoStore:
+    """MongoDB backend (Atlas): set MONGODB_URI. Used on Vercel, where the
+    filesystem is ephemeral -- the database is the only persistent place."""
+    name = "mongodb"
+
+    def __init__(self, uri, dbname=None):
+        import pymongo
+        self.client = pymongo.MongoClient(uri, serverSelectionTimeoutMS=8000)
+        self.db = self.client[dbname or os.environ.get("MONGODB_DB") or "yue_license"]
+        self.keys = self.db["keys"]
+        self.devices = self.db["devices"]
+        self.sessions = self.db["admin_sessions"]
+        self.meta = self.db["meta"]
+        self.audit = self.db["audit"]
+        self.devices.create_index([("key_id", 1), ("hwid", 1)], unique=True)
+        self.devices.create_index("last_seen")
+        self.keys.create_index("key", unique=True)
+        self.sessions.create_index("expires_at")
+        if not self.meta.find_one({"_id": "admin"}):
+            self.meta.insert_one({"_id": "admin",
+                                  "password_hash": hash_password(os.environ.get("YUE_ADMIN_PASSWORD", "changeme"))})
+            log("admin password initialised (change it in the panel)")
+
+    def _next_id(self):
+        d = self.meta.find_one_and_update({"_id": "counter"}, {"$inc": {"seq": 1}},
+                                          upsert=True, return_document=True)
+        return d["seq"]
+
+    @staticmethod
+    def _clean(doc):
+        if doc and "_id" in doc and not isinstance(doc["_id"], int):
+            doc = dict(doc)
+            doc["id"] = doc.pop("_id")
+        elif doc and "_id" in doc:
+            doc = dict(doc)
+            doc["id"] = doc.pop("_id")
+        return doc
+
+    # ---- keys ----
+    def key_by_str(self, key):
+        return self._clean(self.keys.find_one({"key": key}))
+
+    def key_by_id(self, kid):
+        return self._clean(self.keys.find_one({"_id": kid}))
+
+    def keys_list(self, q="", status="", limit=400):
+        cond = {}
+        if status:
+            cond["status"] = status
+        if q:
+            rx = {"$regex": re.escape(q), "$options": "i"}
+            key_ids = [d["key_id"] for d in self.devices.find({"hwid": rx}, {"key_id": 1}).limit(500)]
+            cond["$or"] = [{"key": rx}, {"owner": rx}, {"note": rx}, {"_id": {"$in": key_ids}}]
+        return [self._clean(d) for d in self.keys.find(cond).sort("_id", -1).limit(limit)]
+
+    def key_insert(self, key, owner, max_devices, created_at, expires_at):
+        kid = self._next_id()
+        self.keys.insert_one({"_id": kid, "key": key, "status": "active", "note": "", "owner": owner,
+                              "max_devices": max_devices, "created_at": created_at,
+                              "expires_at": expires_at, "last_seen_at": 0, "last_ip": ""})
+        return kid
+
+    def key_update(self, kid, fields):
+        if fields:
+            self.keys.update_one({"_id": kid}, {"$set": fields})
+
+    def key_delete(self, kid):
+        self.devices.delete_many({"key_id": kid})
+        self.keys.delete_one({"_id": kid})
+
+    def active_keys(self):
+        return [d["key"] for d in self.keys.find({"status": "active"}).sort("_id", 1)]
+
+    def stats(self):
+        by = {d["_id"]: d["n"] for d in self.keys.aggregate([{"$group": {"_id": "$status", "n": {"$sum": 1}}}])}
+        return {"total": self.keys.count_documents({}), "by": by,
+                "devices": self.devices.count_documents({}),
+                "online": self.keys.count_documents({"last_seen_at": {"$gt": time.time() - 300}})}
+
+    # ---- devices ----
+    def devices_all(self):
+        return [self._clean(d) for d in self.devices.find().sort("last_seen", -1).limit(2000)]
+
+    def devices_of(self, kid):
+        return [self._clean(d) for d in self.devices.find({"key_id": kid})]
+
+    def device_add(self, kid, hwid, model, now, ip):
+        self.devices.update_one({"key_id": kid, "hwid": hwid},
+                                {"$set": {"model": model, "last_seen": now, "last_ip": ip},
+                                 "$setOnInsert": {"first_seen": now}}, upsert=True)
+
+    def device_touch(self, kid, hwid, model, now, ip):
+        fields = {"last_seen": now, "last_ip": ip}
+        if model:
+            fields["model"] = model
+        self.devices.update_one({"key_id": kid, "hwid": hwid}, {"$set": fields})
+
+    def device_delete(self, kid, hwid):
+        self.devices.delete_one({"key_id": kid, "hwid": hwid})
+
+    def devices_clear(self, kid):
+        self.devices.delete_many({"key_id": kid})
+
+    # ---- admin sessions ----
+    def session_get(self, token):
+        return self._clean(self.sessions.find_one({"_id": token}))
+
+    def session_add(self, token, now, expires):
+        self.sessions.insert_one({"_id": token, "created_at": now, "expires_at": expires})
+
+    def session_delete(self, token):
+        self.sessions.delete_one({"_id": token})
+
+    def session_cleanup(self, now):
+        self.sessions.delete_many({"expires_at": {"$lt": now}})
+
+    # ---- admin password ----
+    def admin_password(self):
+        d = self.meta.find_one({"_id": "admin"})
+        return d["password_hash"] if d else None
+
+    def admin_set_password(self, h):
+        self.meta.update_one({"_id": "admin"}, {"$set": {"password_hash": h}})
+
+    # ---- audit ----
+    def audit_add(self, at, actor, action, detail):
+        self.audit.insert_one({"at": at, "actor": actor, "action": action, "detail": detail})
+
+    def audit_list(self, limit=300):
+        return [self._clean(d) for d in self.audit.find().sort("_id", -1).limit(limit)]
+
+
+_STORE = None
+_STORE_LOCK = threading.Lock()
+
+
+def store():
+    global _STORE
+    if _STORE is None:
+        with _STORE_LOCK:
+            if _STORE is None:
+                uri = os.environ.get("MONGODB_URI")
+                if uri:
+                    try:
+                        _STORE = MongoStore(uri)
+                    except Exception as e:
+                        log("MongoDB unavailable (%s) -- falling back to SQLite" % (e,))
+                        _STORE = SqliteStore(DB_PATH)
+                else:
+                    _STORE = SqliteStore(DB_PATH)
+                log("storage: %s" % _STORE.name)
+    return _STORE
+
+
+# =========================================================================== #
 # crypto helpers
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 def secret():
     if os.environ.get("YUE_SECRET"):
         return os.environ["YUE_SECRET"].encode()
@@ -151,7 +439,7 @@ def hash_password(pw):
 def check_password(pw, stored):
     try:
         salt, h = stored.split(":", 1)
-    except ValueError:
+    except (ValueError, AttributeError):
         return False
     return hmac.compare_digest(h, hashlib.sha256((salt + pw).encode()).hexdigest())
 
@@ -193,9 +481,9 @@ def new_key():
     return "YUE-" + "-".join(raw[i:i + 4] for i in range(0, 16, 4))
 
 
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 # small in-memory rate limiter
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 _rl_lock = threading.Lock()
 _rl = {}
 
@@ -215,9 +503,9 @@ def rate_limited(ip, bucket, limit, window=60):
         return count > limit
 
 
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 # request/response core (shared by http.server and WSGI)
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 class Response:
     def __init__(self, status=200, body=b"", ctype="text/html; charset=utf-8", headers=None):
         self.status = status
@@ -277,39 +565,34 @@ def parse_dt(value):
 
 
 def status_badge(st):
-    return '<span class="badge b-%s">%s</span>' % (html.escape(st), html.escape(st.upper()))
+    cls = st if st in STATUSES else "revoked"
+    return '<span class="badge b-%s">%s</span>' % (html.escape(cls), html.escape(st.upper()))
 
 
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 # admin authentication
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 def admin_authed(headers):
     tok = parse_cookies(headers.get("cookie")).get("yue_admin")
     if not tok:
         return False
-    row = db().execute("SELECT expires_at FROM admin_sessions WHERE token=?", (tok,)).fetchone()
-    if not row or row["expires_at"] < time.time():
-        return False
-    return True
+    row = store().session_get(tok)
+    return bool(row) and row["expires_at"] >= time.time()
 
 
 def admin_login(pw):
-    row = db().execute("SELECT password_hash FROM admin WHERE id=1").fetchone()
-    if not row or not check_password(pw, row["password_hash"]):
+    if not check_password(pw, store().admin_password()):
         return None
     tok = secrets.token_urlsafe(32)
     now = int(time.time())
-    c = db()
-    c.execute("INSERT INTO admin_sessions(token, created_at, expires_at) VALUES(?,?,?)",
-              (tok, now, now + ADMIN_TTL))
-    c.execute("DELETE FROM admin_sessions WHERE expires_at < ?", (now,))
-    c.commit()
+    store().session_add(tok, now, now + ADMIN_TTL)
+    store().session_cleanup(now)
     return tok
 
 
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 # HTML
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 CSS = """
 :root{--bg:#0b0a10;--panel:#15131d;--panel2:#1b1826;--line:#2c2638;--line2:#4b3a63;
 --txt:#f5f3ff;--sub:#9290a5;--accent:#a855f7;--accent2:#7928ca;--ok:#4ade80;--warn:#fbbf24;--bad:#ff6b9d}
@@ -429,7 +712,8 @@ def dashboard(rows, devices, stats, q, status, msg):
         for lbl, v in stats)
     body = """
 <div class="brand"><div class="logo">Y</div><div><h1>YUE MODS</h1><div class="sub">license admin</div></div>
-  <div style="flex:1"></div><a class="btn" href="/admin/logout">SIGN OUT</a></div>
+  <div style="flex:1"></div><a class="btn" href="/admin/audit">AUDIT</a>
+  <a class="btn" href="/admin/logout">SIGN OUT</a></div>
 %s
 <div class="card"><h2>Overview</h2><div class="grid">%s</div></div>
 <div class="card"><h2>Create keys</h2>
@@ -472,11 +756,11 @@ def audit_page(rows):
     return page("Audit", body)
 
 
-# --------------------------------------------------------------------------- #
-# application logic
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
+# license logic
+# =========================================================================== #
 def get_key_by_str(key):
-    return db().execute("SELECT * FROM keys WHERE key=?", (key.strip().upper(),)).fetchone()
+    return store().key_by_str(key.strip().upper())
 
 
 def key_effective_status(k):
@@ -487,18 +771,8 @@ def key_effective_status(k):
     return "active"
 
 
-def touch_device(key_id, hwid, model, ip):
-    now = int(time.time())
-    c = db()
-    row = c.execute("SELECT id FROM devices WHERE key_id=? AND hwid=?", (key_id, hwid)).fetchone()
-    if row:
-        c.execute("UPDATE devices SET last_seen=?, last_ip=?, model=? WHERE id=?",
-                  (now, ip, model, row["id"]))
-    c.execute("UPDATE keys SET last_seen_at=?, last_ip=? WHERE id=?", (now, ip, key_id))
-    c.commit()
-
-
 def activate(key, hwid, model, ip):
+    s = store()
     k = get_key_by_str(key)
     if not k:
         return {"ok": False, "status": "invalid", "message": "key not found"}
@@ -507,19 +781,18 @@ def activate(key, hwid, model, ip):
         return {"ok": False, "status": st, "message": "key is " + st}
     if not hwid:
         return {"ok": False, "status": "invalid", "message": "missing device id"}
-    devs = db().execute("SELECT hwid FROM devices WHERE key_id=?", (k["id"],)).fetchall()
+    devs = s.devices_of(k["id"])
     known = any(d["hwid"] == hwid for d in devs)
     if not known and k["max_devices"] > 0 and len(devs) >= k["max_devices"]:
         return {"ok": False, "status": "device_limit",
                 "message": "this key is already used on %d device(s)" % len(devs)}
+    now = int(time.time())
     if not known:
-        c = db()
-        now = int(time.time())
-        c.execute("INSERT INTO devices(key_id, hwid, model, first_seen, last_seen, last_ip) VALUES(?,?,?,?,?,?)",
-                  (k["id"], hwid, model, now, now, ip))
-        c.commit()
-    touch_device(k["id"], hwid, model, ip)
-    exp = int(time.time()) + TOKEN_TTL
+        s.device_add(k["id"], hwid, model, now, ip)
+    else:
+        s.device_touch(k["id"], hwid, model, now, ip)
+    s.key_update(k["id"], {"last_seen_at": now, "last_ip": ip})
+    exp = now + TOKEN_TTL
     return {"ok": True, "status": "active", "token": sign_token(k["id"], hwid, exp),
             "expires": exp, "key_expires": k["expires_at"], "message": "welcome"}
 
@@ -531,14 +804,17 @@ def heartbeat(token, hwid, ip):
     key_id, thwid, _ = v
     if hwid and thwid != hwid:
         return {"ok": False, "status": "invalid", "message": "device mismatch"}
-    k = db().execute("SELECT * FROM keys WHERE id=?", (key_id,)).fetchone()
+    s = store()
+    k = s.key_by_id(key_id)
     if not k:
         return {"ok": False, "status": "invalid", "message": "key deleted"}
     st = key_effective_status(k)
     if st != "active":
         return {"ok": False, "status": st, "message": "key is " + st}
-    touch_device(k["id"], thwid, "", ip)
-    exp = int(time.time()) + TOKEN_TTL
+    now = int(time.time())
+    s.device_touch(k["id"], thwid, "", now, ip)
+    s.key_update(k["id"], {"last_seen_at": now, "last_ip": ip})
+    exp = now + TOKEN_TTL
     return {"ok": True, "status": "active", "token": sign_token(k["id"], thwid, exp), "expires": exp}
 
 
@@ -546,15 +822,13 @@ def deactivate(key, hwid):
     k = get_key_by_str(key)
     if not k:
         return {"ok": False, "status": "invalid"}
-    c = db()
-    c.execute("DELETE FROM devices WHERE key_id=? AND hwid=?", (k["id"], hwid))
-    c.commit()
+    store().device_delete(k["id"], hwid)
     return {"ok": True, "status": "deactivated"}
 
 
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 # routing
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 def route(method, path, query, headers, body, ip):
     # ---------------- license API ----------------
     if path in ("/api/activate", "/api/heartbeat", "/api/deactivate"):
@@ -585,31 +859,17 @@ def route(method, path, query, headers, body, ip):
         q = (query.get("q") or [""])[0].strip()
         status = (query.get("status") or [""])[0].strip()
         msg = (query.get("msg") or [""])[0].strip()
-        c = db()
-        sql = "SELECT * FROM keys"
-        args = []
-        where = []
-        if q:
-            where.append("(key LIKE ? OR owner LIKE ? OR note LIKE ? OR id IN (SELECT key_id FROM devices WHERE hwid LIKE ?))")
-            like = "%" + q + "%"
-            args += [like, like, like, like]
-        if status:
-            where.append("status=?")
-            args.append(status)
-        if where:
-            sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY id DESC LIMIT 400"
-        keys = c.execute(sql, args).fetchall()
-        devs = {}
-        for d in c.execute("SELECT * FROM devices ORDER BY last_seen DESC").fetchall():
-            devs.setdefault(d["key_id"], []).append(d)
-        total = c.execute("SELECT COUNT(*) FROM keys").fetchone()[0]
-        by = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) n FROM keys GROUP BY status")}
-        dev_count = c.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
-        online = c.execute("SELECT COUNT(*) FROM keys WHERE last_seen_at > ?", (time.time() - 300,)).fetchone()[0]
-        stats = [("Keys", total), ("Active", by.get("active", 0)), ("Banned", by.get("banned", 0)),
-                 ("Disabled", by.get("disabled", 0)), ("Devices", dev_count), ("Online 5m", online)]
-        return Response(200, dashboard(keys, devs, stats, q, status, msg))
+        s = store()
+        keys = s.keys_list(q, status)
+        devices = {}
+        for d in s.devices_all():
+            devices.setdefault(d["key_id"], []).append(d)
+        stats = s.stats()
+        by = stats["by"]
+        stats_rows = [("Keys", stats["total"]), ("Active", by.get("active", 0)),
+                      ("Banned", by.get("banned", 0)), ("Disabled", by.get("disabled", 0)),
+                      ("Devices", stats["devices"]), ("Online 5m", stats["online"])]
+        return Response(200, dashboard(keys, devices, stats_rows, q, status, msg))
 
     if path == "/admin/login" and method == "POST":
         if rate_limited(ip, "login", 10):
@@ -619,14 +879,14 @@ def route(method, path, query, headers, body, ip):
         tok = admin_login(pw)
         if not tok:
             return Response(200, login_page("wrong password"))
-        audit("admin", "login", ip)
+        store().audit_add(int(time.time()), "admin", "login", ip)
         return Response(303, b"", headers=[("Location", "/admin"),
                                            ("Set-Cookie", "yue_admin=%s; Path=/; HttpOnly; SameSite=Lax" % tok)])
 
     if path == "/admin/logout":
         tok = parse_cookies(headers.get("cookie")).get("yue_admin")
         if tok:
-            c = db(); c.execute("DELETE FROM admin_sessions WHERE token=?", (tok,)); c.commit()
+            store().session_delete(tok)
         return Response(303, b"", headers=[("Location", "/admin"),
                                            ("Set-Cookie", "yue_admin=; Path=/; Max-Age=0")])
 
@@ -642,22 +902,20 @@ def route(method, path, query, headers, body, ip):
             return redirect("/admin?msg=bad+numbers")
         owner = (form.get("owner") or [""])[0][:80]
         exp = parse_dt((form.get("expires") or [""])[0]) or 0
-        c = db()
+        s = store()
         now = int(time.time())
         made = []
         for _ in range(count):
             for _try in range(10):
                 k = new_key()
                 try:
-                    c.execute("INSERT INTO keys(key, status, note, owner, max_devices, created_at, expires_at) "
-                              "VALUES(?, 'active', '', ?, ?, ?, ?)", (k, owner, maxd, now, exp))
+                    s.key_insert(k, owner, maxd, now, exp)
                     made.append(k)
                     break
-                except sqlite3.IntegrityError:
+                except Exception:
                     continue
-        c.commit()
-        audit("admin", "create", "%d key(s) owner=%s expires=%s max_devices=%d: %s"
-              % (len(made), owner, fmt_time(exp) if exp else "never", maxd, ",".join(made)))
+        s.audit_add(now, "admin", "create", "%d key(s) owner=%s expires=%s max_devices=%d: %s"
+                    % (len(made), owner, fmt_time(exp) if exp else "never", maxd, ",".join(made)))
         return redirect("/admin?msg=%d+key(s)+created" % len(made))
 
     if path == "/admin/key_action" and method == "POST":
@@ -667,17 +925,17 @@ def route(method, path, query, headers, body, ip):
         except ValueError:
             kid = 0
         action = (form.get("action") or [""])[0]
-        c = db()
-        k = c.execute("SELECT * FROM keys WHERE id=?", (kid,)).fetchone()
+        s = store()
+        k = s.key_by_id(kid)
         if not k:
             return redirect("/admin?msg=key+not+found")
         if action in ("ban", "disable", "revoke", "enable", "unban"):
             st = {"ban": "banned", "disable": "disabled", "revoke": "revoked",
                   "enable": "active", "unban": "active"}[action]
-            c.execute("UPDATE keys SET status=? WHERE id=?", (st, kid))
+            s.key_update(kid, {"status": st})
             detail = "%s -> %s (%s)" % (k["key"], st, action)
         elif action == "reset_devices":
-            c.execute("DELETE FROM devices WHERE key_id=?", (kid,))
+            s.devices_clear(kid)
             detail = "%s devices reset" % k["key"]
         elif action in ("set_expiry", "clear_expiry"):
             if action == "clear_expiry":
@@ -686,37 +944,32 @@ def route(method, path, query, headers, body, ip):
                 exp = parse_dt((form.get("expires") or [""])[0])
                 if not exp:
                     return redirect("/admin?msg=pick+a+date+and+time")
-            c.execute("UPDATE keys SET expires_at=? WHERE id=?", (exp, kid))
+            s.key_update(kid, {"expires_at": exp})
             detail = "%s expiry -> %s" % (k["key"], fmt_time(exp) if exp else "never")
         elif action == "extend":
-            days = 30
             base = max(k["expires_at"], int(time.time()))
-            c.execute("UPDATE keys SET expires_at=? WHERE id=?", (base + days * 86400, kid))
-            detail = "%s extended %d days" % (k["key"], days)
+            s.key_update(kid, {"expires_at": base + 30 * 86400})
+            detail = "%s extended 30 days" % k["key"]
         elif action == "delete":
-            c.execute("DELETE FROM devices WHERE key_id=?", (kid,))
-            c.execute("DELETE FROM keys WHERE id=?", (kid,))
+            s.key_delete(kid)
             detail = "%s deleted" % k["key"]
         else:
             return redirect("/admin?msg=unknown+action")
-        c.commit()
-        audit("admin", action, detail)
+        s.audit_add(int(time.time()), "admin", action, detail)
         return redirect("/admin?msg=%s" % action.replace("_", "+"))
 
     if path == "/admin/export":
-        keys = db().execute("SELECT key FROM keys WHERE status='active' ORDER BY id").fetchall()
-        return Response(200, "\n".join(r["key"] for r in keys) + "\n", "text/plain")
+        return Response(200, "\n".join(store().active_keys()) + "\n", "text/plain")
 
     if path == "/admin/audit":
-        rows = db().execute("SELECT * FROM audit ORDER BY id DESC LIMIT 300").fetchall()
-        return Response(200, audit_page(rows))
+        return Response(200, audit_page(store().audit_list(300)))
 
     return Response(404, page("404", "<div class='card'>not found</div>"))
 
 
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 # http.server adapter (phone / VPS)
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 class Handler(BaseHTTPRequestHandler):
     server_version = "YueLicense/1.0"
 
@@ -750,19 +1003,37 @@ class Handler(BaseHTTPRequestHandler):
         pass  # keep the console for real events
 
 
+def load_env():
+    """Load ./.env for a local `python3 app.py` run (never overrides real env
+    vars, and never runs for the WSGI import on Vercel)."""
+    try:
+        with open(os.path.join(BASE, ".env"), encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+    except OSError:
+        pass
+
+
 def serve():
-    init_db()
+    load_env()
+    store()
     port = int(os.environ.get("YUE_PORT", "8099"))
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    log("Yue license server on http://127.0.0.1:%d/admin  (db: %s)" % (port, DB_PATH))
+    log("Yue license server on http://127.0.0.1:%d/admin" % port)
     srv.serve_forever()
 
 
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 # WSGI adapter (Vercel / any WSGI host)
-# --------------------------------------------------------------------------- #
+# =========================================================================== #
 def app(environ, start_response):
-    init_db()
+    store()
     method = environ.get("REQUEST_METHOD", "GET")
     path = environ.get("PATH_INFO", "/")
     query = parse_qs(environ.get("QUERY_STRING", ""))

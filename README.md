@@ -2,16 +2,19 @@
 
 Online key system for the mod: you create keys, and you can **ban, disable,
 revoke, reset devices, set an exact expiry date/time or delete** them at any
-time from a web admin panel. Python + SQLite, standard library only - it runs
-in Spck/Termux on the phone, on a VPS, or as a WSGI app on Vercel.
+time from a web admin panel. Python + standard library, with two storage
+backends: **SQLite** (offline, phone/Spck) or **MongoDB Atlas** (persistent on
+Vercel).
 
 ```
 PDZ/YueMods/web/
-  app.py          the whole server + admin panel (single file)
-  test_api.py     end-to-end license lifecycle test
-  api/index.py    Vercel entry point
-  vercel.json     Vercel routing
-  data/           created at first run: yue_license.db + secret.key
+  app.py            server + admin panel + license API (single file)
+  test_api.py       14-check license lifecycle test (SQLite and MongoDB)
+  requirements.txt  pymongo + dnspython (only for MongoDB)
+  api/index.py      Vercel entry point
+  vercel.json       Vercel routing
+  .env              your local secrets (gitignored)
+  data/             SQLite db + secret created at first run
 ```
 
 ## Run it
@@ -23,10 +26,14 @@ python3 app.py
 
 Open **http://127.0.0.1:8099/admin** (on the phone: http://localhost:8099/admin).
 
-- First-run password: `changeme` - set your own before the first run:
-  `YUE_ADMIN_PASSWORD=my-secret python3 app.py`
-- Port: `YUE_PORT=8099` (default).
-- Database: `YUE_DB=/path/to/yue_license.db` (default `web/data/yue_license.db`).
+`.env` is read automatically on `python3 app.py` (never overrides real env
+vars): it already holds your MongoDB URI, so the panel uses Atlas. Remove the
+`MONGODB_URI` line to use SQLite instead.
+
+- Password: `YUE_ADMIN_PASSWORD` in `.env` (default `changeme`).
+- Port: `YUE_PORT=8099`.
+- SQLite file: `YUE_DB=./data/yue_license.db`.
+- MongoDB database: `MONGODB_DB=yue_license`.
 
 ## Admin panel
 
@@ -34,13 +41,11 @@ Open **http://127.0.0.1:8099/admin** (on the phone: http://localhost:8099/admin)
   empty = never expires), **max devices** (`0` = works on any device),
   owner/note.
 - **Per key** - DISABLE / ENABLE, BAN / UNBAN, RESET DEV (unbind phones),
-  **SET EXPIRY** (exact date/time) / NEVER, DELETE, plus filtering by
-  key/owner/HWID/status and EXPORT ACTIVE keys.
-- **Audit log** - every admin action is stored in the `audit` table.
+  **SET EXPIRY** / NEVER, EXTEND, DELETE, filtering and EXPORT ACTIVE keys.
+- **Audit log** - every admin action is stored.
 
-Status meanings: `active` (works), `disabled` (temporarily off, can re-enable),
-`banned` (blocked, can unban), `revoked` (dead until reactivated), `expired`
-(derived from `expires_at`).
+Status meanings: `active` (works), `disabled` (temporarily off), `banned`
+(blocked), `revoked` (dead until reactivated), `expired` (from `expires_at`).
 
 ## License API (what the mod calls)
 
@@ -69,33 +74,44 @@ a ban takes effect within 24 h at the latest - or immediately on heartbeat.
 ## Test
 
 ```bash
-python3 test_api.py   # 14 checks, never touches the real database
+python3 test_api.py                       # SQLite backend
+MONGODB_TEST_URI='mongodb+srv://...' python3 test_api.py   # MongoDB backend
 ```
+
+Both were run here: 14/14 PASS on SQLite and on the Atlas cluster (the test
+database is dropped afterwards).
 
 ## Deploying to Vercel
 
-`vercel.json` + `api/index.py` are ready - deploy with the `web/` folder as
-the project root:
+`vercel.json` + `api/index.py` are ready; deploy with this folder as the
+project root:
 
 ```bash
 cd YueMods/web
 vercel
 ```
 
-Set **`YUE_ADMIN_PASSWORD`** and **`YUE_SECRET`** in the project's
-environment variables.
+Vercel environment variables (Project -> Settings -> Environment Variables):
 
-**Important:** Vercel's filesystem is read-only except `/tmp`, so a SQLite
-file does NOT persist between invocations. For production on Vercel use a
-hosted SQLite (Turso) or Postgres, or run it on a VPS. Local/Spck testing is
-unaffected.
+| name | value |
+|---|---|
+| `MONGODB_URI` | your Atlas connection string |
+| `MONGODB_DB` | `yue_license` (optional) |
+| `YUE_ADMIN_PASSWORD` | your admin password |
+| `YUE_SECRET` | a long random string (tokens must survive instances) |
+
+In Atlas: create the database user and allow network access (`0.0.0.0/0`,
+since Vercel's IPs are dynamic). The filesystem on Vercel is ephemeral, which
+is exactly why MongoDB is the storage there.
 
 ## Security notes
 
-- Serve it over **HTTPS** in production (the key travels in the request).
-- Change the default admin password and keep `data/secret.key` backed up
-  (losing it invalidates every issued token).
+- Serve over **HTTPS** in production.
+- **Rotate the Atlas password** - it was shared in chat once (Database
+  Access -> Edit user).
+- Change the default admin password and keep `YUE_SECRET` backed up (losing
+  it invalidates every issued token).
 - Rate limits are built in (60 API requests/min, 10 logins/min per IP).
-- The HWID is a device fingerprint sent by the mod - it is not a hardware
-  attestation; a determined user can spoof it. Ban/disable still works
-  because the server is the authority on every heartbeat.
+- The HWID is a device fingerprint sent by the mod, not a hardware
+  attestation; ban/disable still works because the server is authoritative on
+  every heartbeat.

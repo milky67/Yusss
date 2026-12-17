@@ -1,0 +1,3 @@
+# Vercel / any host: install these (SQLite mode needs nothing - stdlib only)
+pymongo>=4.6
+dnspython>=2.4
